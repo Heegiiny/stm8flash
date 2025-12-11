@@ -18,7 +18,10 @@
 //#define DEBUG_SPI
 
 #define SPI_DEVICE "/dev/spidev0.0"
-#define RST_GPIO "25"
+/* Default reset GPIO. On some kernels (e.g. Raspberry Pi overlays) GPIO
+ * lines in sysfs start at base 512, so physical GPIO25 appears as 537. */
+#define RST_GPIO_PRIMARY "537"
+#define RST_GPIO_FALLBACK "25"
 #define RISETIME_WORKAROUND 2
 
 // equal to HSI clock
@@ -35,6 +38,66 @@ struct bitbuf {
 	unsigned char *cur, *end;
 	int bit;
 };
+
+/* Selected reset GPIO (can be overridden via env STM8FLASH_RST_GPIO) */
+static const char *rst_gpio;
+
+static int open_gpio_direction(const char *gpio)
+{
+	char path[64];
+	snprintf(path, sizeof(path), "/sys/class/gpio/gpio%s/direction", gpio);
+	return open(path, O_RDWR);
+}
+
+static void pick_reset_gpio(void)
+{
+	if(rst_gpio)
+		return;
+
+	const char *env_gpio = getenv("STM8FLASH_RST_GPIO");
+	if(env_gpio && *env_gpio) {
+		rst_gpio = env_gpio;
+		return;
+	}
+
+	/* Prefer shifted numbering (e.g. gpio537), fall back to legacy (gpio25). */
+	rst_gpio = RST_GPIO_PRIMARY;
+}
+
+static int ensure_gpio_available(void)
+{
+	pick_reset_gpio();
+
+	int fd = open_gpio_direction(rst_gpio);
+	if(fd >= 0)
+		return fd;
+
+	/* Try exporting the currently selected GPIO */
+	int exp = open("/sys/class/gpio/export", O_WRONLY);
+	if(exp >= 0) {
+		write(exp, rst_gpio, strlen(rst_gpio));
+		close(exp);
+	}
+
+	fd = open_gpio_direction(rst_gpio);
+	if(fd >= 0)
+		return fd;
+
+	/* If primary failed and we were not already using the fallback, try it. */
+	if(strcmp(rst_gpio, RST_GPIO_FALLBACK)) {
+		rst_gpio = RST_GPIO_FALLBACK;
+
+		exp = open("/sys/class/gpio/export", O_WRONLY);
+		if(exp >= 0) {
+			write(exp, rst_gpio, strlen(rst_gpio));
+			close(exp);
+		}
+
+		fd = open_gpio_direction(rst_gpio);
+	}
+
+	return fd;
+}
 
 static void bb_extend(struct bitbuf *bb)
 {
@@ -350,8 +413,14 @@ bool spi_finish_session(programmer_t *pgm) {
 }
 
 bool send_sync_sequence(int spi, int *sync_value) {
-	unsigned char sndbuf[32*SPI_BITS1US/8 + SPI_BYTES1MS * 7];
-	unsigned char rcvbuf[sizeof(sndbuf)];
+	// Use static buffer to avoid stack overflow (max size ~7KB at 8MHz)
+	static unsigned char sndbuf[8192];
+	static unsigned char rcvbuf[8192];
+	int buf_size = 32*SPI_BITS1US/8 + SPI_BYTES1MS * 7;
+	if(buf_size > sizeof(sndbuf)) {
+		fprintf(stderr, "Internal error: sync buffer too small\n");
+		return false;
+	}
 	int q=0;
 	int i,j;
 	int sync_start;
@@ -437,26 +506,16 @@ bool spi_open(programmer_t *pgm) {
 	if(spi < 0)
 		return false;
 
-	int fd = open("/sys/class/gpio/gpio" RST_GPIO "/direction", O_RDWR);
+	int fd = ensure_gpio_available();
 	if(fd < 0) {
-		fd = open("/sys/class/gpio/export", O_WRONLY);
-		if(fd >= 0) {
-			write(fd, RST_GPIO, strlen(RST_GPIO));
-			close(fd);
-		}
-
-		fd = open("/sys/class/gpio/gpio" RST_GPIO "/direction", O_RDWR);
-	} 
-
-	if(fd < 0) {
-		fprintf(stderr, "Can't open gpio" RST_GPIO "/direction: %m\n");
+		fprintf(stderr, "Can't open gpio%s/direction: %m\n", rst_gpio);
 		close(spi);
 		return false;
 	}
 	
 	// RESET
 	if(write(fd, "low", 3) != 3) {
-		fprintf(stderr, "Can't write to gpio" RST_GPIO "/direction: %m\n");
+		fprintf(stderr, "Can't write to gpio%s/direction: %m\n", rst_gpio);
 		close(spi);
 		close(fd);
 		return false;
@@ -507,7 +566,7 @@ bool spi_open(programmer_t *pgm) {
 		return false;
 
 	// de-reset
-	fd = open("/sys/class/gpio/gpio" RST_GPIO "/direction", O_RDWR);
+	fd = open_gpio_direction(rst_gpio);
 	if(fd >= 0) {
 		write(fd, "in", 2);
 		close(fd);
@@ -519,7 +578,8 @@ bool spi_open(programmer_t *pgm) {
 
 void spi_close(programmer_t *pgm) {
 	// de-reset
-	int fd = open("/sys/class/gpio/gpio" RST_GPIO "/direction", O_RDWR);
+	pick_reset_gpio();
+	int fd = open_gpio_direction(rst_gpio);
 	if(fd >= 0) {
 		write(fd, "in", 2);
 		close(fd);
@@ -532,7 +592,8 @@ void spi_close(programmer_t *pgm) {
 
 void spi_srst(programmer_t *pgm) {
 	// RESET
-	int fd = open("/sys/class/gpio/gpio" RST_GPIO "/direction", O_RDWR);
+	pick_reset_gpio();
+	int fd = open_gpio_direction(rst_gpio);
 	if(fd >= 0) {
 		write(fd, "low", 3);
 		close(fd);
@@ -541,7 +602,7 @@ void spi_srst(programmer_t *pgm) {
 	usleep(10000);
 
 	// de-reset
-	fd = open("/sys/class/gpio/gpio" RST_GPIO "/direction", O_RDWR);
+	fd = open_gpio_direction(rst_gpio);
 	if(fd >= 0) {
 		write(fd, "in", 2);
 		close(fd);
@@ -563,9 +624,11 @@ int spi_swim_read_range(programmer_t *pgm, const stm8_device_t *device, unsigned
 	spi_swim_write_byte(pgm, 0x00, device->regs.CLK_CKDIVR); // mov 0x00, CLK_DIVR
 	memset(buffer, 0xff, length);
 
+	// Use static buffers to avoid stack overflow on retries
+	// Size: 64 bytes * ~40 bytes per byte + overhead = ~3072 bytes needed
+	static unsigned char sndbuf[3072], rcvbuf[3072];
 	int nr=0, retry=3;
 	while(length > 0) {
-		unsigned char sndbuf[4096], rcvbuf[4096];
 		struct bitbuf bb;
 		bb_init(&bb, sndbuf, sizeof(sndbuf));
 		int l = length;

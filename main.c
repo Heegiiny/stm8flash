@@ -285,6 +285,7 @@ int main(int argc, char **argv) {
 			spawn_error("Failed to open file");
 		fwrite(buf, 1, bytes_count, f);
 		fclose(f);
+		free(buf);
 		fprintf(stderr, "OK\n");
 		fprintf(stderr, "Bytes received: %d\n", bytes_count);
     } else if (action == VERIFY) {
@@ -326,8 +327,12 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Bytes verified: %d\n", bytes_to_verify);
         } else {
             fprintf(stderr, "FAILED\n");
+            free(buf);
+            free(buf2);
             exit(-1);
         }
+        free(buf);
+        free(buf2);
 	} else if (action == WRITE) {
 		if(!(f = fopen(filename, "r")))
 			spawn_error("Failed to open file");
@@ -364,6 +369,7 @@ int main(int argc, char **argv) {
 		fprintf(stderr, "OK\n");
 		fprintf(stderr, "Bytes written: %d\n", sent);
 		fclose(f);
+		free(buf);
 	}
 	return(0);
 }
